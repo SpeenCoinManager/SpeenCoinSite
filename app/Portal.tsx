@@ -175,9 +175,12 @@ export default function Portal() {
       .finally(() => setIsCreatingWallet(false));
   }, [ready, authenticated, activeWallet, isCreatingWallet, createWallet]);
 
-  // Show the welcome bonus popup the first time each wallet address is seen on this device.
+  // Show the welcome bonus popup only for wallets that have never been funded - checked
+  // against actual on-chain balance rather than just "seen before", so it reflects
+  // whether the wallet has actually been used, not just this browser's history.
   useEffect(() => {
     if (!ready || !activeWallet?.address) return;
+    if (solBalance === null || tokenBalance === null) return; // wait for balances to load
 
     const SEEN_WALLETS_KEY = "speen_seen_wallets";
     let seenWallets: string[] = [];
@@ -187,15 +190,19 @@ export default function Portal() {
       seenWallets = [];
     }
 
-    if (!seenWallets.includes(activeWallet.address)) {
-      setShowWelcomeBonus(true);
-      try {
-        localStorage.setItem(SEEN_WALLETS_KEY, JSON.stringify([...seenWallets, activeWallet.address]));
-      } catch {
-        // storage full or unavailable - popup may reappear on next visit, which is harmless
-      }
+    if (seenWallets.includes(activeWallet.address)) return;
+
+    try {
+      localStorage.setItem(SEEN_WALLETS_KEY, JSON.stringify([...seenWallets, activeWallet.address]));
+    } catch {
+      // storage full or unavailable - this check may run again next visit, which is harmless
     }
-  }, [ready, activeWallet?.address]);
+
+    const isUnfunded = parseFloat(solBalance) === 0 && parseFloat(tokenBalance) === 0;
+    if (isUnfunded) {
+      setShowWelcomeBonus(true);
+    }
+  }, [ready, activeWallet?.address, solBalance, tokenBalance]);
 
   // FIX: Jupiter terminal initialization with Data-Length check
   useEffect(() => {
@@ -503,7 +510,7 @@ export default function Portal() {
                         onClick={() => setTransferType("TOKEN")}
                         className={`flex-1 py-1.5 text-xs font-semibold rounded-lg border ${transferType === "TOKEN" ? "bg-indigo-600 text-white border-indigo-600" : "bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700"}`}
                       >
-                        Token
+                        SPEEN
                       </button>
                       <button
                         type="button"
@@ -526,7 +533,7 @@ export default function Portal() {
                     <input
                       type="number"
                       step="any"
-                      placeholder={`Amount (${transferType})`}
+                      placeholder={`Amount (${transferType === "TOKEN" ? "SPEEN" : "SOL"})`}
                       value={amount}
                       onChange={(e) => setAmount(e.target.value)}
                       className="w-full p-2.5 text-xs rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-black text-zinc-900 dark:text-zinc-100"
@@ -538,7 +545,7 @@ export default function Portal() {
                       disabled={isSending}
                       className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:bg-zinc-400 text-white font-medium text-sm rounded-lg transition-colors"
                     >
-                      {isSending ? "Sending..." : `Send ${transferType}`}
+                      {isSending ? "Sending..." : `Send ${transferType === "TOKEN" ? "SPEEN" : "SOL"}`}
                     </button>
 
                     {txStatus && (

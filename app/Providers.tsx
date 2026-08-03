@@ -1,6 +1,7 @@
 'use client';
 
 import { PrivyProvider } from '@privy-io/react-auth';
+import { toSolanaWalletConnectors } from '@privy-io/react-auth/solana';
 import { createSolanaRpc, createSolanaRpcSubscriptions } from '@solana/kit';
 import { getRpcProxyUrl } from './rpcProxy';
 
@@ -21,6 +22,14 @@ export default function Providers({ children }: { children: React.ReactNode }) {
             // Defaults to 'off' - without this, a user with no existing wallet never
             // gets one created, and the UI waits forever for a wallet that never appears.
             createOnLogin: "users-without-wallets",
+          },
+        },
+        // Without this, Privy has no way to detect installed Solana wallets (Phantom,
+        // Solflare, etc.) even with walletList/walletChainType set below - the login
+        // modal falls back to showing "download" for wallets that are actually installed.
+        externalWallets: {
+          solana: {
+            connectors: toSolanaWalletConnectors(),
           },
         },
         solana: {
