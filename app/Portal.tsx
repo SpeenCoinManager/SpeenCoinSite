@@ -1,7 +1,7 @@
 // app/Portal.tsx
 "use client";
 
-import { usePrivy } from "@privy-io/react-auth";
+import { usePrivy, useLogin } from "@privy-io/react-auth";
 import { useWallets, useCreateWallet } from "@privy-io/react-auth/solana";
 import Image from "next/image";
 import { useEffect, useState, useCallback } from "react";
@@ -65,10 +65,37 @@ async function confirmTransactionByPolling(connection: Connection, signature: st
 }
 
 export default function Portal() {
-  const { login, logout, authenticated, user } = usePrivy();
+  const { logout, authenticated, user, ready: privyReady, error: privyInitError } = usePrivy();
   const { ready, wallets } = useWallets();
   const { createWallet } = useCreateWallet();
-  const activeWallet = wallets[0];
+
+  // Prefer a wallet the user actually connected themselves (e.g. Phantom) over Privy's
+  // own embedded wallet, in case both ever end up in this list - see isEmbeddedWallet.
+  const activeWallet = wallets.find((w) => !isEmbeddedWallet(w)) ?? wallets[0];
+
+  // Privy's own embedded wallet implementation exposes `isPrivyWallet` on the underlying
+  // standard-wallet object; external wallets (Phantom, Solflare, etc.) never have it set.
+  // Not part of the public SolanaStandardWallet type, so this reads it defensively.
+  function isEmbeddedWallet(w: (typeof wallets)[number]): boolean {
+    return Boolean((w?.standardWallet as { isPrivyWallet?: boolean } | undefined)?.isPrivyWallet);
+  }
+
+  // Authoritative signal from Privy's own backend for "does this user have a linked
+  // Solana wallet at all" - used to gate embedded-wallet creation below. The live
+  // `wallets` array can lag behind an external wallet's connection handshake, so relying
+  // on `!activeWallet` alone risked creating a redundant embedded wallet for a user who
+  // already had one connected, and then picking the wrong one as the active wallet.
+  const hasLinkedSolanaWallet = user?.linkedAccounts?.some(
+    (acc) => acc.type === "wallet" && acc.chainType === "solana"
+  ) ?? false;
+
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const { login } = useLogin({
+    onError: (error) => {
+      console.error("Privy login failed:", error);
+      setLoginError(`Login failed: ${error}. Try refreshing the page, or try a different browser.`);
+    },
+  });
 
   const [isCreatingWallet, setIsCreatingWallet] = useState(false);
   const [walletCreationError, setWalletCreationError] = useState<string | null>(null);
@@ -88,6 +115,10 @@ export default function Portal() {
   const [txStatus, setTxStatus] = useState<string | null>(null);
 
   const [showWelcomeBonus, setShowWelcomeBonus] = useState(false);
+
+  // Tracks whether window.Jupiter.init() has actually been called, so the wallet-sync
+  // effect below never races ahead of Terminal's own instance existing to receive it.
+  const [isJupiterInitialized, setIsJupiterInitialized] = useState(false);
 
   const fetchBalances = useCallback(async () => {
     if (!activeWallet?.address) return;
@@ -160,6 +191,11 @@ export default function Portal() {
   // config too, so a logged-in user with no wallet could otherwise wait forever.
   useEffect(() => {
     if (!ready || !authenticated || activeWallet || isCreatingWallet) return;
+    // Trust the server-confirmed linked-accounts list over the live `wallets` array here -
+    // an external wallet (e.g. Phantom) can be linked before it shows up in `wallets`,
+    // and creating a redundant embedded wallet in that window is what caused wrong
+    // addresses to surface for users who already had a wallet connected.
+    if (hasLinkedSolanaWallet) return;
 
     setIsCreatingWallet(true);
     setWalletCreationError(null);
@@ -173,7 +209,7 @@ export default function Portal() {
         setWalletCreationError(err?.message || "Failed to create a wallet. Please refresh and try again.");
       })
       .finally(() => setIsCreatingWallet(false));
-  }, [ready, authenticated, activeWallet, isCreatingWallet, createWallet]);
+  }, [ready, authenticated, activeWallet, isCreatingWallet, createWallet, hasLinkedSolanaWallet]);
 
   // Show the welcome bonus popup only for wallets that have never been funded - checked
   // against actual on-chain balance rather than just "seen before", so it reflects
@@ -207,6 +243,8 @@ export default function Portal() {
   // FIX: Jupiter terminal initialization with Data-Length check
   useEffect(() => {
     if (!authenticated) return;
+
+    setIsJupiterInitialized(false);
 
     let timer: NodeJS.Timeout;
     let isCancelled = false;
@@ -243,6 +281,12 @@ export default function Portal() {
               endpoint: SOLANA_RPC_URL,
               strictTokenList: false,
               enableWalletPassthrough: true,
+              // Called if Terminal's own UI ever needs a connect action - our wallet is
+              // already connected via Privy by the time this would fire, so this is a
+              // fallback rather than the primary connect path.
+              onRequestConnectWallet: () => {
+                if (!authenticated) login();
+              },
               connectionProps: {
                 commitment: "confirmed",
                 skipPreflight: true,
@@ -252,6 +296,7 @@ export default function Portal() {
                 initialOutputMint: safeOutputMint,
               },
             });
+            setIsJupiterInitialized(true);
           } catch (err) {
             console.error("Jupiter initialization failed:", err);
           }
@@ -269,64 +314,89 @@ export default function Portal() {
       isCancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [authenticated]);
+  }, [authenticated, login]);
 
-  // Sync Privy wallet with Jupiter Terminal
+  // Sync Privy wallet with Jupiter Terminal. Gated on isJupiterInitialized (set once
+  // window.Jupiter.init() has actually been called) plus its own retry loop, because
+  // window.Jupiter.syncProps can exist as a function before Terminal's own instance has
+  // finished mounting - calling it too early is a silent no-op, and since this effect's
+  // own dependencies (ready/activeWallet) often stabilize before Jupiter's script even
+  // finishes loading, without a retry the sync could simply never happen.
   useEffect(() => {
     const pubKey = safePublicKey(activeWallet?.address);
-    if (
-      typeof window === "undefined" || 
-      !window.Jupiter || 
-      !window.Jupiter.syncProps || 
-      !ready || 
-      !pubKey
-    ) {
-      return;
-    }
+    if (!isJupiterInitialized || !ready || !pubKey) return;
 
-    try {
-      const walletAdapter = {
-        name: "Privy Wallet",
-        icon: "https://privy.io/favicon.ico",
-        publicKey: pubKey,
-        connecting: false,
-        connected: true,
-        readyState: "Installed", // Added standard state requirement
-        sendTransaction: async (tx: VersionedTransaction, conn: Connection, opts: any) => {
-          const signedTx = await signVersionedTx(activeWallet, tx);
-          return conn.sendRawTransaction(signedTx.serialize(), opts);
-        },
-        signTransaction: async (tx: VersionedTransaction) => signVersionedTx(activeWallet, tx),
-        signAllTransactions: async (txs: VersionedTransaction[]) =>
-          Promise.all(txs.map((tx) => signVersionedTx(activeWallet, tx))),
-        signMessage: async (msg: Uint8Array) => {
-          const { signature } = await activeWallet.signMessage({ message: msg });
-          return signature;
-        },
-        connect: async () => {},
-        disconnect: async () => {},
-      };
+    let isCancelled = false;
+    let timer: NodeJS.Timeout;
 
-      window.Jupiter.syncProps({
-        passthroughWalletContextState: {
-          wallet: {
-            adapter: walletAdapter,
-            readyState: "Installed",
-          },
+    const trySync = () => {
+      if (isCancelled) return;
+      if (typeof window === "undefined" || !window.Jupiter?.syncProps) {
+        timer = setTimeout(trySync, 250);
+        return;
+      }
+
+      try {
+        const walletAdapter = {
+          name: "Privy Wallet",
+          url: "https://privy.io",
+          icon: "https://privy.io/favicon.ico",
           publicKey: pubKey,
-          connected: true,
           connecting: false,
-          disconnecting: false,
-          sendTransaction: walletAdapter.sendTransaction,
-          signTransaction: walletAdapter.signTransaction,
-          signAllTransactions: walletAdapter.signAllTransactions,
-          signMessage: walletAdapter.signMessage,
-        },
-      });
-    } catch (err) {
-      console.error("Failed to sync Privy wallet with Jupiter:", err);
-    }
-  }, [ready, activeWallet]);
+          connected: true,
+          readyState: "Installed", // Added standard state requirement
+          sendTransaction: async (tx: VersionedTransaction, conn: Connection, opts: any) => {
+            const signedTx = await signVersionedTx(activeWallet, tx);
+            return conn.sendRawTransaction(signedTx.serialize(), opts);
+          },
+          signTransaction: async (tx: VersionedTransaction) => signVersionedTx(activeWallet, tx),
+          signAllTransactions: async (txs: VersionedTransaction[]) =>
+            Promise.all(txs.map((tx) => signVersionedTx(activeWallet, tx))),
+          signMessage: async (msg: Uint8Array) => {
+            const { signature } = await activeWallet.signMessage({ message: msg });
+            return signature;
+          },
+          connect: async () => {},
+          disconnect: async () => {},
+        };
+
+        const walletEntry = { adapter: walletAdapter, readyState: "Installed" };
+
+        // Terminal expects the full `WalletContextState` shape from
+        // @solana/wallet-adapter-react, not just the fields our own code happens to use -
+        // a partial object (missing autoConnect/wallets/select/connect/disconnect) left
+        // Terminal's own UI unable to recognize the wallet as connected.
+        window.Jupiter.syncProps({
+          passthroughWalletContextState: {
+            autoConnect: true,
+            wallets: [walletEntry],
+            wallet: walletEntry,
+            publicKey: pubKey,
+            connected: true,
+            connecting: false,
+            disconnecting: false,
+            select: () => {},
+            connect: async () => {},
+            disconnect: async () => {},
+            sendTransaction: walletAdapter.sendTransaction,
+            signTransaction: walletAdapter.signTransaction,
+            signAllTransactions: walletAdapter.signAllTransactions,
+            signMessage: walletAdapter.signMessage,
+            signIn: undefined,
+          },
+        });
+      } catch (err) {
+        console.error("Failed to sync Privy wallet with Jupiter:", err);
+      }
+    };
+
+    trySync();
+
+    return () => {
+      isCancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [isJupiterInitialized, ready, activeWallet]);
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -423,9 +493,18 @@ export default function Portal() {
           <div className="flex items-center justify-center py-24">
             <div className="w-full max-w-sm text-center p-8 bg-white dark:bg-zinc-900 rounded-2xl shadow-xl border border-zinc-200 dark:border-zinc-700">
               <p className="text-sm text-zinc-600 dark:text-zinc-400 mb-6">Log in to access your wallet and start trading.</p>
-              <button onClick={login} className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-medium rounded-xl transition-colors shadow-sm">
-                Log in to Start
+              <button
+                onClick={login}
+                disabled={!privyReady}
+                className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-zinc-400 disabled:cursor-not-allowed text-white font-medium rounded-xl transition-colors shadow-sm"
+              >
+                {privyReady ? "Log in to Start" : "Loading..."}
               </button>
+              {(loginError || privyInitError) && (
+                <p className="mt-4 text-xs text-red-600 dark:text-red-400">
+                  {loginError || `Couldn't load login: ${privyInitError?.message}`}
+                </p>
+              )}
             </div>
           </div>
         ) : (
