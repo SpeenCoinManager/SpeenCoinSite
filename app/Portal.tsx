@@ -2,7 +2,7 @@
 "use client";
 
 import { usePrivy, useLogin } from "@privy-io/react-auth";
-import { useWallets, useCreateWallet } from "@privy-io/react-auth/solana";
+import { useWallets, useCreateWallet, useExportWallet } from "@privy-io/react-auth/solana";
 import Image from "next/image";
 import { useEffect, useState, useCallback } from "react";
 import { Connection, VersionedTransaction } from "@solana/web3.js";
@@ -68,6 +68,7 @@ export default function Portal() {
   const { logout, authenticated, user, ready: privyReady, error: privyInitError } = usePrivy();
   const { ready, wallets } = useWallets();
   const { createWallet } = useCreateWallet();
+  const { exportWallet } = useExportWallet();
 
   // Prefer a wallet the user actually connected themselves (e.g. Phantom) over Privy's
   // own embedded wallet, in case both ever end up in this list - see isEmbeddedWallet.
@@ -79,6 +80,10 @@ export default function Portal() {
   function isEmbeddedWallet(w: (typeof wallets)[number]): boolean {
     return Boolean((w?.standardWallet as { isPrivyWallet?: boolean } | undefined)?.isPrivyWallet);
   }
+
+  // Only Privy's own embedded wallet can be exported (Privy holds that key) - an
+  // externally-connected wallet like Phantom already has its key in the user's own hands.
+  const canExportActiveWallet = Boolean(activeWallet) && isEmbeddedWallet(activeWallet);
 
   // Authoritative signal from Privy's own backend for "does this user have a linked
   // Solana wallet at all" - used to gate embedded-wallet creation below. The live
@@ -568,15 +573,28 @@ export default function Portal() {
                   </div>
                 )}
 
-                {ready && activeWallet && (
-                  <button
-                    onClick={fetchBalances}
-                    disabled={isLoadingBalances}
-                    className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline self-end font-medium"
-                  >
-                    {isLoadingBalances ? "Refreshing..." : "↻ Refresh Balances"}
-                  </button>
-                )}
+                <div className="flex items-center justify-between">
+                  {canExportActiveWallet ? (
+                    <button
+                      onClick={() => exportWallet({ address: activeWallet!.address })}
+                      className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                    >
+                      ↗ Export to Phantom
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+
+                  {ready && activeWallet && (
+                    <button
+                      onClick={fetchBalances}
+                      disabled={isLoadingBalances}
+                      className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                    >
+                      {isLoadingBalances ? "Refreshing..." : "↻ Refresh Balances"}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {ready && activeWallet && (
