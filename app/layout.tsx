@@ -20,14 +20,13 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body className={inter.className} suppressHydrationWarning>
-        {/* v4 defaults to Jupiter's "Ultra" swap API, which returns an empty `transaction`
-            field (rather than an error Terminal handles gracefully) whenever a pool has too
-            little liquidity to build a real swap - crashing Terminal's own quote formatter.
-            Verified directly against Jupiter's APIs that SPEEN's pool (~$5 liquidity) hits
-            this exact case, while the classic (non-Ultra) quote+swap endpoints v3 uses still
-            return a real, buildable transaction for the same pair. */}
+        {/* v4 (Ultra mode) crashes fetching a quote for SPEEN's ~$5-liquidity pool, but its
+            UI otherwise works. v3 was tried as a fix for that crash but broke the widget's
+            UI entirely - a worse regression - so staying on v4 despite the quote-fetch issue.
+            See the "Send Funds" flow for a working transfer path that doesn't depend on
+            Jupiter's routing at all. */}
         <Script
-          src="https://terminal.jup.ag/main-v3.js"
+          src="https://terminal.jup.ag/main-v4.js"
           strategy="afterInteractive"
         />
         <Providers>{children}</Providers>
