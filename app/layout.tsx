@@ -20,10 +20,14 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <body className={inter.className} suppressHydrationWarning>
-        {/* plugin.jup.ag/plugin-v1.js was serving Terminal v1.0.16, a much older build than
-            the v4.5.8 API this app is written against (matches @jup-ag/terminal in package.json) */}
+        {/* v4 defaults to Jupiter's "Ultra" swap API, which returns an empty `transaction`
+            field (rather than an error Terminal handles gracefully) whenever a pool has too
+            little liquidity to build a real swap - crashing Terminal's own quote formatter.
+            Verified directly against Jupiter's APIs that SPEEN's pool (~$5 liquidity) hits
+            this exact case, while the classic (non-Ultra) quote+swap endpoints v3 uses still
+            return a real, buildable transaction for the same pair. */}
         <Script
-          src="https://terminal.jup.ag/main-v4.js"
+          src="https://terminal.jup.ag/main-v3.js"
           strategy="afterInteractive"
         />
         <Providers>{children}</Providers>
