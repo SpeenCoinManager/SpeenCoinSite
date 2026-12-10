@@ -12,6 +12,9 @@ import { base64ToBytes, bytesToBase64, confirmTransactionByPolling, formatUsd } 
 import { getRpcProxyUrl } from "./rpcProxy";
 import { safePublicKey, getCorrectAta } from "./solanaHelpers";
 
+// Mirrors MAX_MEMO_BYTES in app/sponsoredTransfer.ts (server-only file, so not imported here).
+const MAX_MEMO_BYTES = 200;
+
 const RAW_MINT = process.env.NEXT_PUBLIC_MINT_ADDRESS?.replace(/['"]/g, "").trim();
 // Routed through /api/rpc so the real (keyed) RPC URL never reaches the browser.
 const SOLANA_RPC_URL = getRpcProxyUrl();
@@ -67,6 +70,9 @@ export default function Portal() {
 
   const [recipient, setRecipient] = useState("");
   const [amount, setAmount] = useState("");
+  // Optional public message stored on-chain with the send (Solana Memo program).
+  const [memo, setMemo] = useState("");
+  const memoBytes = new TextEncoder().encode(memo.trim()).length;
   const [transferType, setTransferType] = useState<"TOKEN" | "SOL">("TOKEN");
   const [isSending, setIsSending] = useState(false);
   const [txStatus, setTxStatus] = useState<string | null>(null);
@@ -223,6 +229,7 @@ export default function Portal() {
     if (!ready || !activeWallet?.address) return setTxStatus("Error: Wallet not connected.");
     if (!safePublicKey(recipient)) return setTxStatus("Error: Invalid recipient address.");
     if (!amount || isNaN(Number(amount)) || Number(amount) <= 0) return setTxStatus("Error: Enter a valid amount.");
+    if (memoBytes > MAX_MEMO_BYTES) return setTxStatus(`Error: Message is too long (max ${MAX_MEMO_BYTES} characters).`);
 
     // The dev wallet sponsors both the network fee and any one-time token-account rent -
     // the server builds the whole transaction (see app/sponsoredTransfer.ts); we only sign.
@@ -231,6 +238,7 @@ export default function Portal() {
       recipientAddress: recipient,
       amount,
       transferType,
+      ...(memo.trim() ? { memo: memo.trim() } : {}),
     };
 
     try {
@@ -268,6 +276,7 @@ export default function Portal() {
       setTxStatus(`Success! Hash: ${signature.slice(0, 8)}...${signature.slice(-8)}`);
       setRecipient("");
       setAmount("");
+      setMemo("");
 
       fetchBalances();
     } catch (err: any) {
@@ -476,6 +485,22 @@ export default function Portal() {
                       className="w-full p-2.5 text-xs rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-black text-zinc-900 dark:text-zinc-100"
                       required
                     />
+
+                    <div>
+                      <textarea
+                        placeholder="Message (optional), e.g. for pizza 🍕"
+                        value={memo}
+                        onChange={(e) => setMemo(e.target.value)}
+                        rows={2}
+                        className="w-full p-2.5 text-xs rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-black text-zinc-900 dark:text-zinc-100 resize-none"
+                      />
+                      <div className="flex justify-between gap-2 text-[10px] mt-0.5">
+                        <span className="text-zinc-400 dark:text-zinc-500">Public and permanent: anyone can read it on the explorer.</span>
+                        <span className={memoBytes > MAX_MEMO_BYTES ? "text-rose-600 font-semibold" : "text-zinc-400 dark:text-zinc-500"}>
+                          {memoBytes}/{MAX_MEMO_BYTES}
+                        </span>
+                      </div>
+                    </div>
 
                     <button
                       type="submit"

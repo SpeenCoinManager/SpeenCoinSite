@@ -9,7 +9,14 @@ import { createAssociatedTokenAccountInstruction, createTransferCheckedInstructi
 import { TOKEN_2022_PROGRAM_ID, getCorrectAta, safePublicKey } from "./solanaHelpers";
 
 const RENT_EXEMPT_MIN_LAMPORTS = 890880;
+// SPL Memo program (v2): attaches a short public text to a transaction. Passing the sender
+// as a signer account makes the program verify that the sender signed it, so the memo
+// provably came from them - useful for keeping track of agreements between friends.
+export const MEMO_PROGRAM_ID = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+export const MAX_MEMO_BYTES = 200; // keeps the transaction well under Solana's 1232-byte limit
+
 const ALLOWED_PROGRAM_IDS = new Set([
+  MEMO_PROGRAM_ID.toBase58(),
   SystemProgram.programId.toBase58(),
   TOKEN_PROGRAM_ID.toBase58(),
   TOKEN_2022_PROGRAM_ID.toBase58(),
@@ -33,6 +40,7 @@ export type SponsoredTransferParams = {
   recipientAddress: string;
   amount: string;
   transferType: "TOKEN" | "SOL";
+  memo?: string; // optional, public, stored on-chain forever
 };
 
 export function parseSponsoredTransferParams(body: unknown): SponsoredTransferParams {
@@ -40,12 +48,22 @@ export function parseSponsoredTransferParams(body: unknown): SponsoredTransferPa
   if (!b || typeof b !== "object") throw new Error("Invalid request body.");
 
   const { senderAddress, recipientAddress, amount, transferType } = b;
+  let memo: string | undefined;
+  if (b.memo !== undefined && b.memo !== null && b.memo !== "") {
+    if (typeof b.memo !== "string") throw new Error("Invalid message.");
+    memo = b.memo.trim();
+    // Control characters (other than newlines) have no business in a memo and could make
+    // explorers render it confusingly.
+    if (/[\u0000-\u0009\u000B-\u001F\u007F]/.test(memo)) throw new Error("Message contains invalid characters.");
+    if (Buffer.byteLength(memo, "utf8") > MAX_MEMO_BYTES) throw new Error(`Message is too long (max ${MAX_MEMO_BYTES} bytes).`);
+    if (memo === "") memo = undefined;
+  }
   if (typeof senderAddress !== "string" || !safePublicKey(senderAddress)) throw new Error("Invalid sender address.");
   if (typeof recipientAddress !== "string" || !safePublicKey(recipientAddress)) throw new Error("Invalid recipient address.");
   if (typeof amount !== "string" || !amount || isNaN(Number(amount)) || Number(amount) <= 0) throw new Error("Invalid amount.");
   if (transferType !== "TOKEN" && transferType !== "SOL") throw new Error("Invalid transfer type.");
 
-  return { senderAddress, recipientAddress, amount, transferType };
+  return { senderAddress, recipientAddress, amount, transferType, memo };
 }
 
 const TOKEN_ACCOUNT_SIZE = 165;
@@ -158,6 +176,16 @@ export async function buildSponsoredTransferMessage(
     // makes every send show up on the coin's own explorer page, and the token program
     // itself rejects the transfer if the mint or decimals don't match.
     instructions.push(createTransferCheckedInstruction(senderAta, mintPubkey, destinationAta, senderPubKey, tokenAmount, decimals, [], programId));
+  }
+
+  if (params.memo) {
+    instructions.push(
+      new TransactionInstruction({
+        programId: MEMO_PROGRAM_ID,
+        keys: [{ pubkey: senderPubKey, isSigner: true, isWritable: false }],
+        data: Buffer.from(params.memo, "utf8"),
+      })
+    );
   }
 
   // Belt-and-suspenders sanity check on top of the byte-equality check the caller does -
