@@ -1,7 +1,7 @@
 // app/api/sponsor-transfer/submit/route.ts
 import { NextResponse } from "next/server";
 import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
-import { buildSponsoredTransferMessage, getDevWalletKeypair, parseSponsoredTransferParams } from "../../../sponsoredTransfer";
+import { buildSponsoredTransferMessage, checkSignedSponsoredTransfer, getDevWalletKeypair, parseSponsoredTransferParams } from "../../../sponsoredTransfer";
 import { isRequestUnlocked } from "../../../portalAuth";
 
 const RAW_MINT = process.env.NEXT_PUBLIC_MINT_ADDRESS?.replace(/['"]/g, "").trim();
@@ -37,15 +37,14 @@ export async function POST(request: Request) {
 
     const connection = new Connection(UPSTREAM_RPC_URL, "confirmed");
     const expectedMessage = await buildSponsoredTransferMessage(connection, devKeypair.publicKey, new PublicKey(RAW_MINT), params, blockhash);
-    const expectedCompiled = expectedMessage.compileToV0Message();
-
-    // This is the entire security boundary: only ever co-sign a transaction whose
-    // content is byte-for-byte what we would have built ourselves from these exact,
-    // server-validated params. If anything was tampered with, this fails.
-    const expectedBytes = Buffer.from(expectedCompiled.serialize());
-    const incomingBytes = Buffer.from(incomingTx.message.serialize());
-    if (!expectedBytes.equals(incomingBytes)) {
-      return NextResponse.json({ error: "Transaction does not match expected transfer." }, { status: 400 });
+    // This is the security boundary protecting the dev wallet: only co-sign a transaction
+    // whose transfers are exactly what we would have built ourselves from these exact,
+    // server-validated params. Wallet-added fee/guard instructions are tolerated within
+    // strict limits (see checkSignedSponsoredTransfer); anything else is refused.
+    const problem = checkSignedSponsoredTransfer(incomingTx, expectedMessage, devKeypair.publicKey, new PublicKey(params.senderAddress));
+    if (problem) {
+      console.warn("Refusing sponsored transfer:", problem);
+      return NextResponse.json({ error: `Transaction does not match the expected transfer (${problem}).` }, { status: 400 });
     }
 
     incomingTx.sign([devKeypair]);

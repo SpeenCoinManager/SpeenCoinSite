@@ -4,7 +4,7 @@
 // transaction that matches, byte-for-byte, what this same builder would produce from the
 // same inputs. That equality check is the entire security boundary protecting the dev
 // wallet's funds; nothing about "trusting" the client's transaction content is safe here.
-import { Connection, Keypair, PublicKey, SystemProgram, TransactionInstruction, TransactionMessage } from "@solana/web3.js";
+import { ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, TransactionInstruction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { createAssociatedTokenAccountInstruction, createTransferCheckedInstruction, getAssociatedTokenAddressSync, ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { TOKEN_2022_PROGRAM_ID, getCorrectAta, safePublicKey } from "./solanaHelpers";
 
@@ -169,4 +169,79 @@ export async function buildSponsoredTransferMessage(
   }
 
   return new TransactionMessage({ payerKey: devWalletPubkey, recentBlockhash: blockhash, instructions });
+}
+
+// Wallets like Phantom edit a transaction before signing it: they add Compute Budget
+// instructions (priority fee) and Lighthouse "guard" instructions (assertions that
+// abort the transaction if balances change unexpectedly). Neither program can move
+// funds. So rather than demanding byte-for-byte equality, which rejected every Phantom
+// send, accept a signed transaction only if:
+//   - the fee payer is still the dev wallet and the signers are exactly dev + sender,
+//   - with Compute Budget and Lighthouse instructions set aside, the remaining
+//     instructions are exactly the ones we built (same programs, accounts, data, order),
+//   - the priority fee the dev wallet would pay is capped,
+//   - no extra instruction references the dev wallet, and there are no lookup tables.
+// Returns null if the transaction is acceptable, or the reason it isn't.
+const LIGHTHOUSE_PROGRAM_ID = new PublicKey("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+const MAX_PRIORITY_FEE_LAMPORTS = BigInt(100_000); // 0.0001 SOL
+const DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION = 200_000;
+
+export function checkSignedSponsoredTransfer(
+  incomingTx: VersionedTransaction,
+  expected: TransactionMessage,
+  devWalletPubkey: PublicKey,
+  senderPubkey: PublicKey
+): string | null {
+  const message = incomingTx.message;
+  if (message.addressTableLookups.length > 0) return "it uses address lookup tables";
+
+  const signers = message.staticAccountKeys.slice(0, message.header.numRequiredSignatures);
+  const expectedSigners = devWalletPubkey.equals(senderPubkey) ? [devWalletPubkey] : [devWalletPubkey, senderPubkey];
+  if (signers.length !== expectedSigners.length || !expectedSigners.every((k) => signers.some((s) => s.equals(k)))) {
+    return "its signers changed";
+  }
+
+  const decompiled = TransactionMessage.decompile(message);
+  if (!decompiled.payerKey.equals(devWalletPubkey)) return "its fee payer changed";
+  if (decompiled.recentBlockhash !== expected.recentBlockhash) return "its blockhash changed";
+
+  const core: TransactionInstruction[] = [];
+  let computeUnitPrice = BigInt(0); // micro-lamports per compute unit
+  let computeUnitLimit: number | null = null;
+
+  for (const ix of decompiled.instructions) {
+    if (ix.programId.equals(ComputeBudgetProgram.programId)) {
+      const kind = ix.data[0];
+      if (kind === 2 && ix.data.length >= 5) computeUnitLimit = ix.data.readUInt32LE(1);
+      else if (kind === 3 && ix.data.length >= 9) computeUnitPrice = ix.data.readBigUInt64LE(1);
+      else if (kind !== 1 && kind !== 4) return "it has an unknown compute budget instruction";
+      continue;
+    }
+    if (ix.programId.equals(LIGHTHOUSE_PROGRAM_ID)) {
+      // Guards should only ever check the user's own accounts. Keeping the dev wallet out
+      // means no added instruction can make it pay for anything.
+      if (ix.keys.some((k) => k.pubkey.equals(devWalletPubkey))) return "a wallet guard instruction references the sponsor wallet";
+      continue;
+    }
+    core.push(ix);
+  }
+
+  if (core.length !== expected.instructions.length) return "instructions were added or removed";
+  for (let i = 0; i < core.length; i++) {
+    const got = core[i];
+    const want = expected.instructions[i];
+    const sameAccounts = got.keys.length === want.keys.length && got.keys.every((k, j) => k.pubkey.equals(want.keys[j].pubkey));
+    if (!got.programId.equals(want.programId) || !sameAccounts || !Buffer.from(got.data).equals(Buffer.from(want.data))) {
+      return `instruction ${i + 1} was changed`;
+    }
+  }
+
+  // Priority fee = price (micro-lamports/CU) x limit / 1e6. Without an explicit limit the
+  // runtime allows 200k CU per non-compute-budget instruction.
+  const nonBudgetInstructions = decompiled.instructions.filter((ix) => !ix.programId.equals(ComputeBudgetProgram.programId)).length;
+  const limit = BigInt(computeUnitLimit ?? DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION * nonBudgetInstructions);
+  const priorityFeeLamports = (computeUnitPrice * limit + BigInt(999_999)) / BigInt(1_000_000);
+  if (priorityFeeLamports > MAX_PRIORITY_FEE_LAMPORTS) return "the wallet set too high a priority fee";
+
+  return null;
 }
