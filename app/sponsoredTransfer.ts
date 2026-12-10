@@ -5,7 +5,7 @@
 // same inputs. That equality check is the entire security boundary protecting the dev
 // wallet's funds; nothing about "trusting" the client's transaction content is safe here.
 import { Connection, Keypair, PublicKey, SystemProgram, TransactionInstruction, TransactionMessage } from "@solana/web3.js";
-import { createAssociatedTokenAccountInstruction, createTransferInstruction, getAssociatedTokenAddressSync, ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@solana/spl-token";
+import { createAssociatedTokenAccountInstruction, createTransferCheckedInstruction, getAssociatedTokenAddressSync, ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_PROGRAM_ID } from "@solana/spl-token";
 import { TOKEN_2022_PROGRAM_ID, getCorrectAta, safePublicKey } from "./solanaHelpers";
 
 const RENT_EXEMPT_MIN_LAMPORTS = 890880;
@@ -154,7 +154,10 @@ export async function buildSponsoredTransferMessage(
       );
     }
 
-    instructions.push(createTransferInstruction(senderAta, destinationAta, senderPubKey, tokenAmount, [], programId));
+    // TransferChecked (not plain Transfer) so the transaction names the mint: that's what
+    // makes every send show up on the coin's own explorer page, and the token program
+    // itself rejects the transfer if the mint or decimals don't match.
+    instructions.push(createTransferCheckedInstruction(senderAta, mintPubkey, destinationAta, senderPubKey, tokenAmount, decimals, [], programId));
   }
 
   // Belt-and-suspenders sanity check on top of the byte-equality check the caller does -
