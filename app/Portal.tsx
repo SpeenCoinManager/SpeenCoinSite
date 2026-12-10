@@ -8,7 +8,7 @@ import { useEffect, useState, useCallback } from "react";
 import { Connection, VersionedTransaction } from "@solana/web3.js";
 import PriceChart from "./PriceChart";
 import SwapCard from "./SwapCard";
-import { base64ToBytes, bytesToBase64, confirmTransactionByPolling } from "./txHelpers";
+import { base64ToBytes, bytesToBase64, confirmTransactionByPolling, formatUsd } from "./txHelpers";
 import { getRpcProxyUrl } from "./rpcProxy";
 import { safePublicKey, getCorrectAta } from "./solanaHelpers";
 
@@ -72,6 +72,32 @@ export default function Portal() {
   const [txStatus, setTxStatus] = useState<string | null>(null);
 
   const [showWelcomeBonus, setShowWelcomeBonus] = useState(false);
+
+  // Dollar prices (see app/api/price/route.ts), refreshed every minute.
+  const [prices, setPrices] = useState<{ solUsd: number; speenUsd: number } | null>(null);
+  useEffect(() => {
+    if (!authenticated) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await fetch("/api/price");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled) setPrices(data);
+      } catch {
+        // keep showing the last known prices
+      }
+    };
+    load();
+    const timer = setInterval(load, 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [authenticated]);
+
+  const solUsdValue = prices && solBalance !== null ? parseFloat(solBalance) * prices.solUsd : null;
+  const speenUsdValue = prices && tokenBalance !== null ? parseFloat(tokenBalance) * prices.speenUsd : null;
 
   const fetchBalances = useCallback(async () => {
     if (!activeWallet?.address) return;
@@ -310,6 +336,9 @@ export default function Portal() {
                     <p className="text-base font-bold text-zinc-900 dark:text-zinc-100 mt-0.5">
                       {isLoadingBalances ? "..." : solBalance !== null ? `${solBalance} SOL` : "0 SOL"}
                     </p>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                      {solUsdValue !== null ? `≈ ${formatUsd(solUsdValue)}` : "\u00a0"}
+                    </p>
                   </div>
 
                   <div className="bg-indigo-50 dark:bg-indigo-950/50 p-3 rounded-xl border border-indigo-100 dark:border-indigo-900 text-center">
@@ -317,7 +346,20 @@ export default function Portal() {
                     <p className="text-base font-bold text-indigo-900 dark:text-indigo-200 mt-0.5">
                       {isLoadingBalances ? "..." : tokenBalance !== null ? tokenBalance : "0"}
                     </p>
+                    <p className="text-xs text-indigo-600/80 dark:text-indigo-300/80 mt-0.5">
+                      {speenUsdValue !== null ? `≈ ${formatUsd(speenUsdValue)}` : "\u00a0"}
+                    </p>
                   </div>
+
+                  {prices && solUsdValue !== null && speenUsdValue !== null && (
+                    <p className="col-span-2 text-[11px] text-center text-zinc-500 dark:text-zinc-400">
+                      Total ≈ <span className="font-semibold text-zinc-700 dark:text-zinc-200">{formatUsd(solUsdValue + speenUsdValue)}</span>
+                      {" · "}1 trillion SPEEN ≈ {formatUsd(prices.speenUsd * 1e12)}
+                      <span className="block text-[10px] text-zinc-400 dark:text-zinc-500">
+                        At the pool&apos;s current price. Selling a lot at once gets less.
+                      </span>
+                    </p>
+                  )}
                 </div>
               )}
 

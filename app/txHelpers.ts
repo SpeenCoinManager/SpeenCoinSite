@@ -56,3 +56,10 @@ export function formatUnits(raw: bigint | string, decimals: number, maxFractionD
   const fraction = (abs % base).toString().padStart(decimals, "0").slice(0, maxFractionDigits).replace(/0+$/, "");
   return `${negative ? "-" : ""}${whole}${fraction ? "." + fraction : ""}`;
 }
+
+// Dollar amounts from fractions of a cent up to thousands: "$1,234.56", "$0.12", "$0.0089".
+export function formatUsd(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "$0.00";
+  if (value >= 0.01) return "$" + value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return "$" + value.toPrecision(2).replace(/0+$/, "");
+}
