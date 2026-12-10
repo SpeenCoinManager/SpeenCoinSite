@@ -208,9 +208,15 @@ export async function buildSponsoredTransferMessage(
 //   - with Compute Budget and Lighthouse instructions set aside, the remaining
 //     instructions are exactly the ones we built (same programs, accounts, data, order),
 //   - the priority fee the dev wallet would pay is capped,
-//   - no extra instruction references the dev wallet, and there are no lookup tables.
+//   - no added instruction can make the dev wallet pay (Lighthouse assertions may *read*
+//     it), and there are no lookup tables.
 // Returns null if the transaction is acceptable, or the reason it isn't.
 const LIGHTHOUSE_PROGRAM_ID = new PublicKey("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+// Lighthouse instruction numbers: 0 MemoryWrite, 1 MemoryClose, 2-17 assertions
+// (AssertAccountData, ..., AssertAccountInfo = 5, AssertTokenAccount = 9, AssertSysvarClock = 15,
+// ...). Phantom's guards seen on-chain use 2, 5, 9 and 15.
+const LIGHTHOUSE_FIRST_ASSERTION = 2;
+const LIGHTHOUSE_LAST_ASSERTION = 17;
 const MAX_PRIORITY_FEE_LAMPORTS = BigInt(100_000); // 0.0001 SOL
 const DEFAULT_COMPUTE_UNITS_PER_INSTRUCTION = 200_000;
 
@@ -246,9 +252,17 @@ export function checkSignedSponsoredTransfer(
       continue;
     }
     if (ix.programId.equals(LIGHTHOUSE_PROGRAM_ID)) {
-      // Guards should only ever check the user's own accounts. Keeping the dev wallet out
-      // means no added instruction can make it pay for anything.
-      if (ix.keys.some((k) => k.pubkey.equals(devWalletPubkey))) return "a wallet guard instruction references the sponsor wallet";
+      // Phantom guards the fee payer's balance too, and on a sponsored send the fee payer is
+      // the dev wallet (it shows up when the dev wallet pays to create the recipient's token
+      // account). Lighthouse's assertion instructions only read accounts and abort the
+      // transaction if a check fails, so they're fine. Its memory instructions (MemoryWrite = 0,
+      // MemoryClose = 1) take a payer, so those, or anything unrecognised, must not touch the
+      // dev wallet.
+      const kind = ix.data[0];
+      const isAssertion = kind !== undefined && kind >= LIGHTHOUSE_FIRST_ASSERTION && kind <= LIGHTHOUSE_LAST_ASSERTION;
+      if (!isAssertion && ix.keys.some((k) => k.pubkey.equals(devWalletPubkey))) {
+        return "a wallet guard instruction could make the sponsor wallet pay";
+      }
       continue;
     }
     core.push(ix);
