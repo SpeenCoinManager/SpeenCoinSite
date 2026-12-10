@@ -5,7 +5,7 @@
 // large amount at once gets less, because each sale pushes the price down.
 import { NextResponse } from "next/server";
 import { isRequestUnlocked } from "../../portalAuth";
-import { getQuote, getSpeenDecimals, SOL_DECIMALS, SOL_MINT } from "../../jupiter";
+import { getReferenceQuote, getSpeenDecimals, REF_SOL_IN, SOL_DECIMALS, SOL_MINT } from "../../jupiter";
 
 const CACHE_MS = 30_000;
 let cached: { at: number; body: { solUsd: number; speenUsd: number } } | null = null;
@@ -17,10 +17,10 @@ export async function GET(request: Request) {
   if (cached && Date.now() - cached.at < CACHE_MS) return NextResponse.json(cached.body);
 
   try {
-    const refSolIn = BigInt(100_000); // 0.0001 SOL
+    const refSolIn = REF_SOL_IN; // 0.0001 SOL
     const [priceRes, ref, speenDecimals] = await Promise.all([
       fetch(`https://lite-api.jup.ag/price/v3?ids=${SOL_MINT}`, { cache: "no-store" }),
-      getQuote("BUY", refSolIn),
+      getReferenceQuote(),
       getSpeenDecimals(),
     ]);
     const solUsd = Number((await priceRes.json())?.[SOL_MINT]?.usdPrice);

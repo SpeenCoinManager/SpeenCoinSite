@@ -61,6 +61,13 @@ export default function Portal() {
   const [walletCreationError, setWalletCreationError] = useState<string | null>(null);
 
   const [copiedAddress, setCopiedAddress] = useState(false);
+  // The SPEEN token account (ATA) is hidden by default: friends kept copying it as their
+  // receiving address and coins sent there got stranded. Power users can toggle it on to
+  // jump to its explorer page; the choice is remembered in this browser.
+  const [tokenAccountAddress, setTokenAccountAddress] = useState<string | null>(null);
+  const [showTokenAccount, setShowTokenAccount] = useState<boolean>(
+    () => typeof window !== "undefined" && localStorage.getItem("speen:showTokenAccount") === "1"
+  );
 
   // Balance States
   const [solBalance, setSolBalance] = useState<string | null>(null);
@@ -133,6 +140,7 @@ export default function Portal() {
       }
 
       const { ata: derivedAta } = await getCorrectAta(connection, mintPubKey, walletPubKey);
+      setTokenAccountAddress(derivedAta.toBase58());
 
       try {
         const ataBalanceInfo = await connection.getTokenAccountBalance(derivedAta);
@@ -147,6 +155,7 @@ export default function Portal() {
 
           if (parsedAccounts.value.length > 0) {
             const acc = parsedAccounts.value[0];
+            setTokenAccountAddress(acc.pubkey.toBase58());
             setTokenBalance(acc.account.data.parsed.info.tokenAmount.uiAmountString || "0");
           } else {
             setTokenBalance("0");
@@ -404,7 +413,45 @@ export default function Portal() {
                         </button>
                       </div>
                     </div>
-                  ) : walletCreationError ? (
+                  ) : null}
+                  {ready && activeWallet && (
+                    <div className="mt-3">
+                      <button
+                        onClick={() => {
+                          const next = !showTokenAccount;
+                          setShowTokenAccount(next);
+                          localStorage.setItem("speen:showTokenAccount", next ? "1" : "0");
+                        }}
+                        className="text-[11px] text-zinc-500 dark:text-zinc-400 hover:underline"
+                      >
+                        {showTokenAccount ? "▾ Hide SPEEN token account" : "▸ Show SPEEN token account (advanced)"}
+                      </button>
+                      {showTokenAccount && (
+                        <div className="mt-1.5">
+                          <code className="text-xs break-all text-zinc-500 dark:text-zinc-400 font-mono bg-zinc-50 dark:bg-black p-2 rounded border border-dashed border-zinc-300 dark:border-zinc-700 block">
+                            {tokenAccountAddress ?? "Loading..."}
+                          </code>
+                          <div className="flex items-start justify-between gap-2 mt-1.5">
+                            <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                              ⚠ Not your address. Don&apos;t share it or send coins to it: they can get stuck.
+                              Use it only to look up SPEEN transactions.
+                            </p>
+                            {tokenAccountAddress && (
+                              <a
+                                href={`https://explorer.solana.com/address/${tokenAccountAddress}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline font-medium shrink-0"
+                              >
+                                Explorer ↗
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {!ready || activeWallet ? null : walletCreationError ? (
                     <div>
                       <p className="text-xs text-red-500">{walletCreationError}</p>
                       <button
@@ -521,7 +568,7 @@ export default function Portal() {
             </div>
 
             <div className="lg:col-span-2 flex flex-col gap-6">
-              {RAW_MINT && <PriceChart mint={RAW_MINT} symbol="SPEEN" />}
+              {RAW_MINT && <PriceChart symbol="SPEEN" />}
 
               <div>
                 <h2 className="text-md font-bold text-zinc-900 dark:text-zinc-100 mb-2 text-left">
