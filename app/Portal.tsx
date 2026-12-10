@@ -355,9 +355,9 @@ export default function Portal() {
                     <p className="col-span-2 text-[11px] text-center text-zinc-500 dark:text-zinc-400">
                       Total ≈ <span className="font-semibold text-zinc-700 dark:text-zinc-200">{formatUsd(solUsdValue + speenUsdValue)}</span>
                       {" · "}1 trillion SPEEN ≈ {formatUsd(prices.speenUsd * 1e12)}
-                      <span className="block text-[10px] text-zinc-400 dark:text-zinc-500">
+                      {/* <span className="block text-[10px] text-zinc-400 dark:text-zinc-500">
                         At the pool&apos;s current price. Selling a lot at once gets less.
-                      </span>
+                      </span> */}
                     </p>
                   )}
                 </div>
