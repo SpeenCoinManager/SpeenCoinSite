@@ -53,9 +53,32 @@ export async function POST(request: Request) {
     return NextResponse.json({ quote, inDecimals, outDecimals, priceImpactPct, slippageBps: SLIPPAGE_BPS });
   } catch (err) {
     const message = (err as Error).message || "Couldn't get a quote.";
-    const friendly = /no route|could not find any route/i.test(message)
-      ? "No trade route right now - the pool may be empty or the amount too small."
-      : message;
-    return NextResponse.json({ error: friendly }, { status: 502 });
+    if (!/no routes? found|could not find any route/i.test(message)) {
+      return NextResponse.json({ error: message }, { status: 502 });
+    }
+    // Almost always a sell too small to be worth even 1 lamport (the smallest unit of
+    // SOL) - 1 million SPEEN is worth less than that. Suggest a minimum from the current
+    // price: enough SPEEN to get ~100 lamports back.
+    if (side === "SELL") {
+      try {
+        const refSolIn = BigInt(100_000);
+        const ref = await getQuote("BUY", refSolIn);
+        const speenDecimals = await getSpeenDecimals();
+        const minRaw = (BigInt(ref.outAmount) * BigInt(100)) / refSolIn;
+        const minWhole = minRaw / BigInt(10) ** BigInt(speenDecimals);
+        // Round up to a leading digit followed by zeros, e.g. 693,371,617 -> 700,000,000.
+        const digits = minWhole.toString().length;
+        const unit = BigInt(10) ** BigInt(Math.max(0, digits - 1));
+        const nice = ((minWhole + unit - BigInt(1)) / unit) * unit;
+        const pretty = nice.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+        return NextResponse.json(
+          { error: `That's too little SPEEN to sell: it's worth less than the smallest bit of SOL. Try at least ${pretty} SPEEN.` },
+          { status: 422 }
+        );
+      } catch {
+        // fall through to the generic message
+      }
+    }
+    return NextResponse.json({ error: "Jupiter couldn't find a way to make this trade right now. Try a different amount." }, { status: 422 });
   }
 }
