@@ -48,6 +48,37 @@ export function parseSponsoredTransferParams(body: unknown): SponsoredTransferPa
   return { senderAddress, recipientAddress, amount, transferType };
 }
 
+const TOKEN_ACCOUNT_SIZE = 165;
+const ACCOUNT_TYPE_TOKEN_ACCOUNT = 2; // Token-2022 extension marker byte at offset 165
+
+// What kind of thing a pasted recipient address actually is. People copying addresses
+// around easily grab the wrong one (a token account, or the coin's mint address), and
+// on-chain those transfers "succeed" while the coins become permanently unreachable.
+type RecipientKind =
+  | { kind: "wallet"; exists: boolean }
+  | { kind: "speenTokenAccount" }
+  | { kind: "other" };
+
+function classifyRecipient(
+  info: { owner: PublicKey; data: Buffer } | null,
+  mintPubkey: PublicKey,
+  tokenProgramId: PublicKey
+): RecipientKind {
+  if (!info) return { kind: "wallet", exists: false };
+  if (info.owner.equals(SystemProgram.programId) && info.data.length === 0) return { kind: "wallet", exists: true };
+
+  const isTokenAccountLayout =
+    info.data.length === TOKEN_ACCOUNT_SIZE ||
+    (info.data.length > TOKEN_ACCOUNT_SIZE && info.data[TOKEN_ACCOUNT_SIZE] === ACCOUNT_TYPE_TOKEN_ACCOUNT);
+  if (info.owner.equals(tokenProgramId) && isTokenAccountLayout && mintPubkey.equals(new PublicKey(info.data.subarray(0, 32)))) {
+    return { kind: "speenTokenAccount" };
+  }
+  return { kind: "other" };
+}
+
+const NOT_A_WALLET_ERROR =
+  "That address isn't a wallet (it looks like a token account or the coin's own address). Ask your friend for the \"Your Address\" shown at the top of their portal.";
+
 // Builds the exact same TransactionMessage every time for the same (params, blockhash) -
 // used both to hand the client an unsigned tx to sign, and to re-derive what to expect
 // when the client hands a signed one back.
@@ -65,6 +96,14 @@ export async function buildSponsoredTransferMessage(
   if (params.transferType === "SOL") {
     const lamportsToSend = Math.floor(parseFloat(params.amount) * 1e9);
     if (lamportsToSend <= 0) throw new Error("Invalid amount.");
+
+    const recipient = classifyRecipient(await connection.getAccountInfo(recipientPubKey), mintPubkey, TOKEN_2022_PROGRAM_ID);
+    if (recipient.kind !== "wallet") throw new Error(NOT_A_WALLET_ERROR);
+    // A wallet holding 0 SOL can't be topped up with less than Solana's minimum balance -
+    // the network rejects the transfer outright, with a cryptic error, if you try.
+    if (!recipient.exists && lamportsToSend < RENT_EXEMPT_MIN_LAMPORTS) {
+      throw new Error(`That wallet has no SOL yet, so the first SOL sent to it must be at least ${(RENT_EXEMPT_MIN_LAMPORTS / 1e9).toFixed(6)} SOL (Solana's minimum).`);
+    }
 
     const senderBalance = await connection.getBalance(senderPubKey);
     const remaining = senderBalance - lamportsToSend;
@@ -96,10 +135,19 @@ export async function buildSponsoredTransferMessage(
     if (tokenAmount <= BigInt(0)) throw new Error("Invalid amount.");
     if (currentBalance < tokenAmount) throw new Error("Insufficient token balance.");
 
-    const destinationAta = getAssociatedTokenAddressSync(mintPubkey, recipientPubKey, true, programId, ASSOCIATED_TOKEN_PROGRAM_ID);
-    const ataInfo = await connection.getAccountInfo(destinationAta);
+    const recipient = classifyRecipient(await connection.getAccountInfo(recipientPubKey), mintPubkey, programId);
+    if (recipient.kind === "other") throw new Error(NOT_A_WALLET_ERROR);
 
-    if (!ataInfo || ataInfo.data.length === 0) {
+    // If they pasted someone's SPEEN token account, that account is exactly where the
+    // coins belong - send straight to it. (Previously this derived a token account *of*
+    // the token account, stranding the coins where no one could ever spend them.)
+    const sendingToTokenAccount = recipient.kind === "speenTokenAccount";
+    const destinationAta = sendingToTokenAccount
+      ? recipientPubKey
+      : getAssociatedTokenAddressSync(mintPubkey, recipientPubKey, true, programId, ASSOCIATED_TOKEN_PROGRAM_ID);
+    const ataInfo = sendingToTokenAccount ? null : await connection.getAccountInfo(destinationAta);
+
+    if (!sendingToTokenAccount && (!ataInfo || ataInfo.data.length === 0)) {
       // Dev wallet pays the one-time rent to create the recipient's token account.
       instructions.push(
         createAssociatedTokenAccountInstruction(devWalletPubkey, destinationAta, recipientPubKey, mintPubkey, programId, ASSOCIATED_TOKEN_PROGRAM_ID)

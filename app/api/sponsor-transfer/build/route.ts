@@ -2,15 +2,15 @@
 import { NextResponse } from "next/server";
 import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
 import { buildSponsoredTransferMessage, getDevWalletKeypair, parseSponsoredTransferParams } from "../../../sponsoredTransfer";
+import { isRequestUnlocked } from "../../../portalAuth";
 
 const RAW_MINT = process.env.NEXT_PUBLIC_MINT_ADDRESS?.replace(/['"]/g, "").trim();
 const UPSTREAM_RPC_URL = process.env.SOLANA_RPC_URL?.replace(/['"]/g, "").trim() || "https://api.mainnet-beta.solana.com";
 
 export async function POST(request: Request) {
-  // Gated behind the same passcode cookie as the rest of the app - not a rate limiter,
-  // but it keeps this endpoint from being wide open to the entire internet.
-  const cookieHeader = request.headers.get("cookie") || "";
-  if (!cookieHeader.includes("portal_unlocked=granted")) {
+  // Requires the server-signed unlock cookie (see app/portalAuth.ts) - a hand-set
+  // cookie no longer gets through, so strangers can't spend the dev wallet's SOL.
+  if (!isRequestUnlocked(request)) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   }
 

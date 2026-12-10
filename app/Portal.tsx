@@ -105,7 +105,7 @@ export default function Portal() {
   const [isCreatingWallet, setIsCreatingWallet] = useState(false);
   const [walletCreationError, setWalletCreationError] = useState<string | null>(null);
 
-  const [tokenAta, setTokenAta] = useState<string | null>(null);
+  const [copiedAddress, setCopiedAddress] = useState(false);
 
   // Balance States
   const [solBalance, setSolBalance] = useState<string | null>(null);
@@ -153,7 +153,6 @@ export default function Portal() {
       }
 
       const { ata: derivedAta } = await getCorrectAta(connection, mintPubKey, walletPubKey);
-      setTokenAta(derivedAta.toBase58());
 
       try {
         const ataBalanceInfo = await connection.getTokenAccountBalance(derivedAta);
@@ -168,7 +167,6 @@ export default function Portal() {
 
           if (parsedAccounts.value.length > 0) {
             const acc = parsedAccounts.value[0];
-            setTokenAta(acc.pubkey.toBase58());
             setTokenBalance(acc.account.data.parsed.info.tokenAmount.uiAmountString || "0");
           } else {
             setTokenBalance("0");
@@ -536,14 +534,35 @@ export default function Portal() {
               <div className="text-left bg-white dark:bg-zinc-900 p-4 rounded-lg border border-zinc-200 dark:border-zinc-700 flex flex-col gap-3">
                 <div>
                   <p className="text-xs text-zinc-500 font-medium uppercase tracking-wider mb-1">
-                    Main Wallet Address
+                    Your Address
                   </p>
                   {!ready ? (
                     <p className="text-xs text-zinc-400">Checking wallets...</p>
                   ) : activeWallet ? (
-                    <code className="text-xs break-all text-zinc-800 dark:text-zinc-200 font-mono bg-zinc-50 dark:bg-black p-2 rounded border border-zinc-100 dark:border-zinc-800 block">
-                      {activeWallet.address}
-                    </code>
+                    <div>
+                      <code className="text-xs break-all text-zinc-800 dark:text-zinc-200 font-mono bg-zinc-50 dark:bg-black p-2 rounded border border-zinc-100 dark:border-zinc-800 block">
+                        {activeWallet.address}
+                      </code>
+                      <div className="flex items-center justify-between gap-2 mt-1.5">
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          Share this to receive SPEEN or SOL.
+                        </p>
+                        <button
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(activeWallet.address);
+                              setCopiedAddress(true);
+                              setTimeout(() => setCopiedAddress(false), 2000);
+                            } catch {
+                              // clipboard blocked - the address is still selectable above
+                            }
+                          }}
+                          className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline font-medium shrink-0"
+                        >
+                          {copiedAddress ? "✓ Copied" : "Copy"}
+                        </button>
+                      </div>
+                    </div>
                   ) : walletCreationError ? (
                     <div>
                       <p className="text-xs text-red-500">{walletCreationError}</p>
@@ -561,17 +580,6 @@ export default function Portal() {
                     <p className="text-xs text-amber-600 animate-pulse">Generating wallet...</p>
                   )}
                 </div>
-
-                {ready && activeWallet && (
-                  <div>
-                    <p className="text-xs text-indigo-600 dark:text-indigo-400 font-medium uppercase tracking-wider mb-1">
-                      Token Address (ATA)
-                    </p>
-                    <code className="text-xs break-all text-indigo-900 dark:text-indigo-200 font-mono bg-indigo-50 dark:bg-indigo-950/40 p-2 rounded border border-indigo-100 dark:border-indigo-900 block">
-                      {tokenAta || "Calculating Token Address..."}
-                    </code>
-                  </div>
-                )}
 
                 <div className="flex items-center justify-between">
                   {canExportActiveWallet ? (
@@ -620,7 +628,7 @@ export default function Portal() {
 
                     <input
                       type="text"
-                      placeholder="Recipient Address"
+                      placeholder="Friend's wallet address"
                       value={recipient}
                       onChange={(e) => setRecipient(e.target.value)}
                       className="w-full p-2.5 text-xs rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-black text-zinc-900 dark:text-zinc-100 font-mono"

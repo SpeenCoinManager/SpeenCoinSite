@@ -1,5 +1,6 @@
 // app/api/unlock/route.ts
 import { NextResponse } from "next/server";
+import { getUnlockToken, UNLOCK_COOKIE_NAME } from "../../portalAuth";
 
 export async function POST(request: Request) {
   let passcode: string | undefined;
@@ -20,7 +21,7 @@ export async function POST(request: Request) {
   }
 
   const response = NextResponse.json({ ok: true });
-  response.cookies.set("portal_unlocked", "granted", {
+  response.cookies.set(UNLOCK_COOKIE_NAME, getUnlockToken()!, {
     httpOnly: true,
     secure: true,
     sameSite: "lax",

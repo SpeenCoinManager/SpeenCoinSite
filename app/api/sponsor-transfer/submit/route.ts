@@ -2,13 +2,14 @@
 import { NextResponse } from "next/server";
 import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
 import { buildSponsoredTransferMessage, getDevWalletKeypair, parseSponsoredTransferParams } from "../../../sponsoredTransfer";
+import { isRequestUnlocked } from "../../../portalAuth";
 
 const RAW_MINT = process.env.NEXT_PUBLIC_MINT_ADDRESS?.replace(/['"]/g, "").trim();
 const UPSTREAM_RPC_URL = process.env.SOLANA_RPC_URL?.replace(/['"]/g, "").trim() || "https://api.mainnet-beta.solana.com";
 
 export async function POST(request: Request) {
-  const cookieHeader = request.headers.get("cookie") || "";
-  if (!cookieHeader.includes("portal_unlocked=granted")) {
+  // Same server-signed cookie check as /build (see app/portalAuth.ts).
+  if (!isRequestUnlocked(request)) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   }
 
