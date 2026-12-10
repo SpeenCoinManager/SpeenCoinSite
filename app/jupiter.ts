@@ -1,0 +1,94 @@
+// app/jupiter.ts
+// Server-only. Thin wrapper over Jupiter's Swap API, limited to the SOL <-> SPEEN pair so
+// our routes can't be used as a general-purpose Jupiter proxy.
+import { Connection, PublicKey } from "@solana/web3.js";
+
+export const SOL_MINT = "So11111111111111111111111111111111111111112";
+export const SOL_DECIMALS = 9;
+export const SLIPPAGE_BPS = 500; // 5% - SPEEN's pool is tiny, so prices move fast
+
+const SPEEN_MINT = process.env.NEXT_PUBLIC_MINT_ADDRESS?.replace(/['"]/g, "").trim() || "";
+const UPSTREAM_RPC_URL = process.env.SOLANA_RPC_URL?.replace(/['"]/g, "").trim() || "https://api.mainnet-beta.solana.com";
+
+// Jupiter's free "lite" API needs no key. If they ever start requiring one, set
+// JUPITER_API_KEY in Vercel (server-only - never NEXT_PUBLIC_) and this switches over.
+const JUPITER_API_KEY = process.env.JUPITER_API_KEY?.trim();
+const JUPITER_BASE = JUPITER_API_KEY ? "https://api.jup.ag/swap/v1" : "https://lite-api.jup.ag/swap/v1";
+
+export type Side = "BUY" | "SELL";
+
+export function getSpeenMint(): string {
+  if (!SPEEN_MINT) throw new Error("NEXT_PUBLIC_MINT_ADDRESS is not configured.");
+  return SPEEN_MINT;
+}
+
+let cachedSpeenDecimals: number | null = null;
+export async function getSpeenDecimals(): Promise<number> {
+  if (cachedSpeenDecimals !== null) return cachedSpeenDecimals;
+  const connection = new Connection(UPSTREAM_RPC_URL, "confirmed");
+  const supply = await connection.getTokenSupply(new PublicKey(getSpeenMint()));
+  cachedSpeenDecimals = supply.value.decimals;
+  return cachedSpeenDecimals;
+}
+
+export function mintsForSide(side: Side): { inputMint: string; outputMint: string } {
+  const speen = getSpeenMint();
+  return side === "BUY" ? { inputMint: SOL_MINT, outputMint: speen } : { inputMint: speen, outputMint: SOL_MINT };
+}
+
+async function jupiterFetch(path: string, init?: RequestInit): Promise<unknown> {
+  const res = await fetch(`${JUPITER_BASE}${path}`, {
+    ...init,
+    headers: { ...(init?.headers || {}), ...(JUPITER_API_KEY ? { "x-api-key": JUPITER_API_KEY } : {}) },
+    cache: "no-store",
+  });
+  const text = await res.text();
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`Jupiter returned an unexpected response (HTTP ${res.status}).`);
+  }
+  if (!res.ok || (data && typeof data === "object" && "error" in data)) {
+    const message = (data as { error?: string })?.error;
+    throw new Error(message ? `Jupiter: ${message}` : `Jupiter request failed (HTTP ${res.status}).`);
+  }
+  return data;
+}
+
+export type JupiterQuote = {
+  inputMint: string;
+  outputMint: string;
+  inAmount: string;
+  outAmount: string;
+  otherAmountThreshold: string;
+  [key: string]: unknown;
+};
+
+export async function getQuote(side: Side, rawAmount: bigint): Promise<JupiterQuote> {
+  const { inputMint, outputMint } = mintsForSide(side);
+  const params = new URLSearchParams({
+    inputMint,
+    outputMint,
+    amount: rawAmount.toString(),
+    slippageBps: String(SLIPPAGE_BPS),
+    restrictIntermediateTokens: "true",
+  });
+  return (await jupiterFetch(`/quote?${params}`)) as JupiterQuote;
+}
+
+export async function getSwapTransaction(quote: JupiterQuote, userPublicKey: string): Promise<string> {
+  const data = (await jupiterFetch("/swap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      quoteResponse: quote,
+      userPublicKey,
+      dynamicComputeUnitLimit: true,
+      // Caps the priority fee at 0.00005 SOL so a busy network can't surprise anyone.
+      prioritizationFeeLamports: { priorityLevelWithMaxLamports: { maxLamports: 50000, priorityLevel: "medium" } },
+    }),
+  })) as { swapTransaction?: string };
+  if (!data.swapTransaction) throw new Error("Jupiter didn't return a transaction.");
+  return data.swapTransaction;
+}

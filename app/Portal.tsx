@@ -7,62 +7,14 @@ import Image from "next/image";
 import { useEffect, useState, useCallback } from "react";
 import { Connection, VersionedTransaction } from "@solana/web3.js";
 import PriceChart from "./PriceChart";
+import SwapCard from "./SwapCard";
+import { base64ToBytes, bytesToBase64, confirmTransactionByPolling } from "./txHelpers";
 import { getRpcProxyUrl } from "./rpcProxy";
 import { safePublicKey, getCorrectAta } from "./solanaHelpers";
 
-declare global {
-  interface Window {
-    Jupiter: any;
-  }
-}
-
-// Clean and sanitize env vars
 const RAW_MINT = process.env.NEXT_PUBLIC_MINT_ADDRESS?.replace(/['"]/g, "").trim();
 // Routed through /api/rpc so the real (keyed) RPC URL never reaches the browser.
 const SOLANA_RPC_URL = getRpcProxyUrl();
-
-// Buffer isn't polyfilled in the browser, so base64 <-> bytes needs its own helpers here.
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-// Privy's Solana wallet only exposes signMessage/signTransaction/signAndSendTransaction,
-// each taking and returning raw bytes (not web3.js Transaction objects) - so every
-// caller needs to serialize before signing and deserialize after.
-async function signVersionedTx(
-  wallet: { signTransaction: (input: { transaction: Uint8Array }) => Promise<{ signedTransaction: Uint8Array }> },
-  tx: VersionedTransaction
-): Promise<VersionedTransaction> {
-  const { signedTransaction } = await wallet.signTransaction({ transaction: tx.serialize() });
-  return VersionedTransaction.deserialize(signedTransaction);
-}
-
-// Plain HTTP polling instead of Connection.confirmTransaction's WebSocket-subscription
-// path - our RPC proxy (/api/rpc) is a stateless serverless function and can't relay
-// a WebSocket connection, so a subscription-based confirm would never resolve.
-async function confirmTransactionByPolling(connection: Connection, signature: string, timeoutMs = 60000): Promise<void> {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const { value } = await connection.getSignatureStatuses([signature]);
-    const status = value[0];
-    if (status?.err) throw new Error(`Transaction failed: ${JSON.stringify(status.err)}`);
-    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") return;
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-  }
-  throw new Error("Transaction confirmation timed out. Check the explorer for the signature status.");
-}
 
 export default function Portal() {
   const { logout, authenticated, user, ready: privyReady, error: privyInitError } = usePrivy();
@@ -120,10 +72,6 @@ export default function Portal() {
   const [txStatus, setTxStatus] = useState<string | null>(null);
 
   const [showWelcomeBonus, setShowWelcomeBonus] = useState(false);
-
-  // Tracks whether window.Jupiter.init() has actually been called, so the wallet-sync
-  // effect below never races ahead of Terminal's own instance existing to receive it.
-  const [isJupiterInitialized, setIsJupiterInitialized] = useState(false);
 
   const fetchBalances = useCallback(async () => {
     if (!activeWallet?.address) return;
@@ -242,164 +190,6 @@ export default function Portal() {
       setShowWelcomeBonus(true);
     }
   }, [ready, activeWallet?.address, solBalance, tokenBalance]);
-
-  // FIX: Jupiter terminal initialization with Data-Length check
-  useEffect(() => {
-    if (!authenticated) return;
-
-    setIsJupiterInitialized(false);
-
-    let timer: NodeJS.Timeout;
-    let isCancelled = false;
-
-    const initJupiter = async () => {
-      let safeOutputMint = undefined;
-
-      if (RAW_MINT) {
-        try {
-          const connection = new Connection(SOLANA_RPC_URL, "confirmed");
-          const mintKey = safePublicKey(RAW_MINT);
-          if (mintKey) {
-            const info = await connection.getAccountInfo(mintKey);
-            // CRITICAL CHECK: Ensure account has data before Jupiter tries to decode it
-            if (info && info.data.length > 0) {
-              safeOutputMint = RAW_MINT;
-            } else {
-              console.warn("Mint account has 0 bytes of data. Withholding from Jupiter to prevent Codec crash.");
-            }
-          }
-        } catch (err) {
-          console.error("Mint validation error:", err);
-        }
-      }
-
-      if (isCancelled) return;
-
-      const startJup = () => {
-        if (typeof window !== "undefined" && window.Jupiter) {
-          try {
-            window.Jupiter.init({
-              displayMode: "integrated",
-              integratedTargetId: "integrated-terminal",
-              endpoint: SOLANA_RPC_URL,
-              strictTokenList: false,
-              enableWalletPassthrough: true,
-              // Called if Terminal's own UI ever needs a connect action - our wallet is
-              // already connected via Privy by the time this would fire, so this is a
-              // fallback rather than the primary connect path.
-              onRequestConnectWallet: () => {
-                if (!authenticated) login();
-              },
-              connectionProps: {
-                commitment: "confirmed",
-                skipPreflight: true,
-              },
-              formProps: {
-                initialInputMint: "So11111111111111111111111111111111111111112",
-                initialOutputMint: safeOutputMint,
-              },
-            });
-            setIsJupiterInitialized(true);
-          } catch (err) {
-            console.error("Jupiter initialization failed:", err);
-          }
-        } else {
-          timer = setTimeout(startJup, 250);
-        }
-      };
-
-      startJup();
-    };
-
-    initJupiter();
-
-    return () => {
-      isCancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [authenticated, login]);
-
-  // Sync Privy wallet with Jupiter Terminal. Gated on isJupiterInitialized (set once
-  // window.Jupiter.init() has actually been called) plus its own retry loop, because
-  // window.Jupiter.syncProps can exist as a function before Terminal's own instance has
-  // finished mounting - calling it too early is a silent no-op, and since this effect's
-  // own dependencies (ready/activeWallet) often stabilize before Jupiter's script even
-  // finishes loading, without a retry the sync could simply never happen.
-  useEffect(() => {
-    const pubKey = safePublicKey(activeWallet?.address);
-    if (!isJupiterInitialized || !ready || !pubKey) return;
-
-    let isCancelled = false;
-    let timer: NodeJS.Timeout;
-
-    const trySync = () => {
-      if (isCancelled) return;
-      if (typeof window === "undefined" || !window.Jupiter?.syncProps) {
-        timer = setTimeout(trySync, 250);
-        return;
-      }
-
-      try {
-        const walletAdapter = {
-          name: "Privy Wallet",
-          url: "https://privy.io",
-          icon: "https://privy.io/favicon.ico",
-          publicKey: pubKey,
-          connecting: false,
-          connected: true,
-          readyState: "Installed", // Added standard state requirement
-          sendTransaction: async (tx: VersionedTransaction, conn: Connection, opts: any) => {
-            const signedTx = await signVersionedTx(activeWallet, tx);
-            return conn.sendRawTransaction(signedTx.serialize(), opts);
-          },
-          signTransaction: async (tx: VersionedTransaction) => signVersionedTx(activeWallet, tx),
-          signAllTransactions: async (txs: VersionedTransaction[]) =>
-            Promise.all(txs.map((tx) => signVersionedTx(activeWallet, tx))),
-          signMessage: async (msg: Uint8Array) => {
-            const { signature } = await activeWallet.signMessage({ message: msg });
-            return signature;
-          },
-          connect: async () => {},
-          disconnect: async () => {},
-        };
-
-        const walletEntry = { adapter: walletAdapter, readyState: "Installed" };
-
-        // Terminal expects the full `WalletContextState` shape from
-        // @solana/wallet-adapter-react, not just the fields our own code happens to use -
-        // a partial object (missing autoConnect/wallets/select/connect/disconnect) left
-        // Terminal's own UI unable to recognize the wallet as connected.
-        window.Jupiter.syncProps({
-          passthroughWalletContextState: {
-            autoConnect: true,
-            wallets: [walletEntry],
-            wallet: walletEntry,
-            publicKey: pubKey,
-            connected: true,
-            connecting: false,
-            disconnecting: false,
-            select: () => {},
-            connect: async () => {},
-            disconnect: async () => {},
-            sendTransaction: walletAdapter.sendTransaction,
-            signTransaction: walletAdapter.signTransaction,
-            signAllTransactions: walletAdapter.signAllTransactions,
-            signMessage: walletAdapter.signMessage,
-            signIn: undefined,
-          },
-        });
-      } catch (err) {
-        console.error("Failed to sync Privy wallet with Jupiter:", err);
-      }
-    };
-
-    trySync();
-
-    return () => {
-      isCancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [isJupiterInitialized, ready, activeWallet]);
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -668,12 +458,13 @@ export default function Portal() {
 
               <div>
                 <h2 className="text-md font-bold text-zinc-900 dark:text-zinc-100 mb-2 text-left">
-                  Trade Speen Coin
+                  Buy / Sell Speen Coin
                 </h2>
-                <div
-                  id="integrated-terminal"
-                  className="w-full min-h-[600px] h-[600px] rounded-xl overflow-hidden border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
-                />
+                {ready && activeWallet ? (
+                  <SwapCard wallet={activeWallet} solBalance={solBalance} tokenBalance={tokenBalance} onTraded={fetchBalances} />
+                ) : (
+                  <p className="text-xs text-zinc-400">Waiting for your wallet...</p>
+                )}
               </div>
             </div>
           </div>
